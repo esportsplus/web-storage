@@ -1,5 +1,6 @@
 import { encryption } from '@esportsplus/utilities';
 import { DriverType } from './constants';
+import { isEnvelope, NEVER, protect } from './envelope';
 import { IndexedDBDriver } from '~/drivers/indexeddb';
 import { LocalStorageDriver } from '~/drivers/localstorage';
 import { MemoryDriver } from '~/drivers/memory';
@@ -12,11 +13,54 @@ import type { Driver, Filter, GlobalCallback, KeyCallback, MigrationFn, Options,
 const VERSION_KEY = '__version__';
 
 
-function isEnvelope<V>(value: unknown): value is TTLEnvelope<V> {
-    return value !== null
-        && typeof value === 'object'
-        && '__e' in (value as Record<string, unknown>)
-        && '__v' in (value as Record<string, unknown>);
+// Every salt (one per session that wrote to the store) needs a slow key derivation, and the cipher only
+// caches a limited number of derived keys. Working salt by salt derives each key once, whatever order the
+// values are in.
+async function decryptAll(values: unknown[], cipher: Cipher): Promise<unknown[]> {
+    let result: unknown[] = new Array(values.length),
+        salts = new Map<string, number[]>();
+
+    for (let i = 0, n = values.length; i < n; i++) {
+        let value = values[i];
+
+        if (typeof value !== 'string') {
+            result[i] = deserialize(value);
+            continue;
+        }
+
+        let salt = value.slice(0, value.indexOf('.')),
+            indexes = salts.get(salt);
+
+        if (indexes) {
+            indexes.push(i);
+        }
+        else {
+            salts.set(salt, [i]);
+        }
+    }
+
+    for (let indexes of salts.values()) {
+        for (let i = 0, n = indexes.length; i < n; i++) {
+            result[indexes[i]] = await deserialize(values[indexes[i]], cipher);
+        }
+    }
+
+    return result;
+}
+
+// Values that are missing or cannot be decrypted are left out
+async function decryptMap<K, V>(raw: Map<K, V>, cipher: Cipher): Promise<Map<K, V>> {
+    let keys = [...raw.keys()],
+        result = new Map<K, V>(),
+        values = await decryptAll([...raw.values()], cipher);
+
+    for (let i = 0, n = keys.length; i < n; i++) {
+        if (values[i] !== undefined) {
+            result.set(keys[i], values[i] as V);
+        }
+    }
+
+    return result;
 }
 
 function deserialize<V>(value: unknown): V | undefined;
@@ -50,6 +94,23 @@ async function serialize<V>(value: V, cipher: Cipher | null): Promise<string | V
     return value;
 }
 
+// True when `all` can hand out what the driver returned: nothing to hide, to unwrap or to expire
+function isPlain(raw: Record<string, unknown>): boolean {
+    if (VERSION_KEY in raw || Object.getPrototypeOf(raw) !== Object.prototype) {
+        return false;
+    }
+
+    for (let key in raw) {
+        let value = raw[key];
+
+        if (value === undefined || value === null || isEnvelope(value)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 function notify<T>(
     globals: Set<GlobalCallback<T>>,
     listeners: Map<keyof T, Set<KeyCallback<T>>>,
@@ -70,16 +131,38 @@ function notify<T>(
     }
 }
 
+// Old values as subscribers get them, without the TTL envelope
+function previous<K, V>(raw: Map<K, V>): Map<K, V> {
+    let result = new Map<K, V>();
+
+    for (let [key, value] of raw) {
+        result.set(key, unwrap<V>(value).value);
+    }
+
+    return result;
+}
+
 function unwrap<V>(value: unknown): { expired: boolean; hasTTL: boolean; value: V } {
     if (isEnvelope<V>(value)) {
         return {
             expired: Date.now() > value.__e,
-            hasTTL: true,
+            hasTTL: value.__e !== NEVER,
             value: value.__v
         };
     }
 
     return { expired: false, hasTTL: false, value: value as V };
+}
+
+// A stored null counts as missing
+function withoutNull<K, V>(raw: Map<K, V>): Map<K, V> {
+    for (let [key, value] of raw) {
+        if (value === null) {
+            raw.delete(key);
+        }
+    }
+
+    return raw;
 }
 
 async function migrate<T>(driver: Driver<T>, migrations: Record<number, MigrationFn>, version: number): Promise<void> {
@@ -171,6 +254,81 @@ class Local<T> {
     }
 
 
+    // Calls `live` for every live key and returns the expired entries
+    private async inspect(live: (key: keyof T) => void): Promise<[keyof T, () => T[keyof T]][]> {
+        let expired: [keyof T, () => T[keyof T]][] = [];
+
+        if (this.cipher === null) {
+            await this.driver.scan((key, expires, read) => {
+                if (key as string === VERSION_KEY) {
+                    return;
+                }
+
+                if (expires !== Infinity && Date.now() > expires) {
+                    expired.push([key, () => unwrap<T[keyof T]>(read()).value]);
+                }
+                else {
+                    live(key);
+                }
+            });
+
+            return expired;
+        }
+
+        let keys: (keyof T)[] = [],
+            values: unknown[] = [];
+
+        await this.driver.scan((key, _, read) => {
+            if (key as string !== VERSION_KEY) {
+                keys.push(key);
+                values.push(read());
+            }
+        });
+
+        values = await decryptAll(values, this.cipher);
+
+        for (let i = 0, n = keys.length; i < n; i++) {
+            if (values[i] === undefined) {
+                continue;
+            }
+
+            let unwrapped = unwrap<T[keyof T]>(values[i]);
+
+            if (unwrapped.expired) {
+                expired.push([keys[i], () => unwrapped.value]);
+            }
+            else {
+                live(keys[i]);
+            }
+        }
+
+        return expired;
+    }
+
+    // Same as `inspect`, and deletes the expired entries
+    private async sweep(live: (key: keyof T) => void): Promise<void> {
+        let expired = await this.inspect(live);
+
+        if (expired.length > 0) {
+            await this.driver.delete(expired.map(([key]) => key));
+        }
+    }
+
+    private watched(): boolean {
+        if (this.globals.size > 0) {
+            return true;
+        }
+
+        for (let set of this.listeners.values()) {
+            if (set.size > 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+
     async all(): Promise<T> {
         await this.ready;
 
@@ -178,19 +336,23 @@ class Local<T> {
             raw = await this.driver.all(),
             result = {} as T;
 
+        if (this.cipher === null && isPlain(raw as Record<string, unknown>)) {
+            return raw;
+        }
+
+        let decrypted = this.cipher === null
+                ? null
+                : await decryptAll(Object.values(raw as Record<string, unknown>), this.cipher),
+            i = 0;
+
         for (let key in raw) {
-            if (key === VERSION_KEY) {
+            let value = decrypted === null ? deserialize(raw[key]) : decrypted[i++];
+
+            if (key === VERSION_KEY || value === undefined) {
                 continue;
             }
 
-            let deserialized = this.cipher === null
-                    ? deserialize<T[keyof T] | TTLEnvelope<T[keyof T]>>(raw[key])
-                    : await deserialize<T[keyof T] | TTLEnvelope<T[keyof T]>>(raw[key], this.cipher),
-                unwrapped = unwrap<T[keyof T]>(deserialized);
-
-            if (deserialized === undefined) {
-                continue;
-            }
+            let unwrapped = unwrap<T[keyof T]>(value);
 
             if (unwrapped.expired) {
                 expired.push(key as keyof T);
@@ -210,8 +372,18 @@ class Local<T> {
     async clear(): Promise<void> {
         await this.ready;
 
-        let allData = await this.all(),
-            keys = Object.keys(allData as Record<string, unknown>) as (keyof T)[];
+        let allData = {} as T;
+
+        if (this.watched()) {
+            allData = await this.all();
+        }
+        else {
+            // Nobody needs the old values. Reading a single key instead of all of them keeps the order of
+            // overlapping calls: operations started right after `clear` still run before it wipes the store.
+            await this.only(VERSION_KEY as keyof T);
+        }
+
+        let keys = Object.keys(allData as Record<string, unknown>) as (keyof T)[];
 
         await this.driver.clear();
         await this.driver.set(VERSION_KEY as keyof T, this.version as T[keyof T]);
@@ -224,30 +396,15 @@ class Local<T> {
     async cleanup(): Promise<void> {
         await this.ready;
 
-        let expired: (keyof T)[] = [],
-            oldValues = new Map<keyof T, T[keyof T]>();
-
-        await this.driver.map(async (raw, key) => {
-            if (key as string === VERSION_KEY) {
-                return;
-            }
-
-            let deserialized = this.cipher === null
-                    ? deserialize<T[keyof T] | TTLEnvelope<T[keyof T]>>(raw)
-                    : await deserialize<T[keyof T] | TTLEnvelope<T[keyof T]>>(raw, this.cipher),
-                unwrapped = unwrap<T[keyof T]>(deserialized);
-
-            if (deserialized !== undefined && unwrapped.expired) {
-                expired.push(key);
-                oldValues.set(key, unwrapped.value);
-            }
-        });
+        let expired = await this.inspect(() => {});
 
         if (expired.length > 0) {
-            await this.driver.delete(expired);
+            await this.driver.delete(expired.map(([key]) => key));
 
             for (let i = 0, n = expired.length; i < n; i++) {
-                notify(this.globals, this.listeners, expired[i], undefined, oldValues.get(expired[i]));
+                let [key, read] = expired[i];
+
+                notify(this.globals, this.listeners, key, undefined, read());
             }
         }
     }
@@ -255,34 +412,9 @@ class Local<T> {
     async count(): Promise<number> {
         await this.ready;
 
-        let expired: (keyof T)[] = [],
-            total = 0;
+        let total = 0;
 
-        await this.driver.map(async (raw, key) => {
-            if (key as string === VERSION_KEY) {
-                return;
-            }
-
-            let deserialized = this.cipher === null
-                    ? deserialize<T[keyof T] | TTLEnvelope<T[keyof T]>>(raw)
-                    : await deserialize<T[keyof T] | TTLEnvelope<T[keyof T]>>(raw, this.cipher),
-                unwrapped = unwrap<T[keyof T]>(deserialized);
-
-            if (deserialized === undefined) {
-                return;
-            }
-
-            if (unwrapped.expired) {
-                expired.push(key);
-                return;
-            }
-
-            total++;
-        });
-
-        if (expired.length > 0) {
-            await this.driver.delete(expired);
-        }
+        await this.sweep(() => { total++; });
 
         return total;
     }
@@ -290,19 +422,15 @@ class Local<T> {
     async delete(...keys: (keyof T)[]): Promise<void> {
         await this.ready;
 
-        let oldValues = new Map<keyof T, T[keyof T] | undefined>(),
-            raw = await this.driver.only(keys);
-
-        for (let [key, value] of raw) {
-            let deserialized = this.cipher === null
-                    ? deserialize<T[keyof T] | TTLEnvelope<T[keyof T]>>(value)
-                    : await deserialize<T[keyof T] | TTLEnvelope<T[keyof T]>>(value, this.cipher),
-                unwrapped = unwrap<T[keyof T]>(deserialized);
-
-            oldValues.set(key, deserialized === undefined ? undefined : unwrapped.value);
-        }
+        let old = await this.driver.peek(keys);
 
         await this.driver.delete(keys);
+
+        if (!this.watched()) {
+            return;
+        }
+
+        let oldValues = previous(this.cipher === null ? withoutNull(old()) : await decryptMap(old(), this.cipher));
 
         for (let i = 0, n = keys.length; i < n; i++) {
             notify(this.globals, this.listeners, keys[i], undefined, oldValues.get(keys[i]));
@@ -319,7 +447,7 @@ class Local<T> {
             stopped = false;
 
         await this.driver.map(async (raw, key) => {
-            if (stopped || key as string === VERSION_KEY) {
+            if (key as string === VERSION_KEY) {
                 return;
             }
 
@@ -340,7 +468,7 @@ class Local<T> {
             if (await fn({ i: i++, key, stop, value: unwrapped.value })) {
                 result[key] = unwrapped.value;
             }
-        });
+        }, () => stopped);
 
         if (expired.length > 0) {
             await this.driver.delete(expired);
@@ -387,34 +515,9 @@ class Local<T> {
     async keys(): Promise<(keyof T)[]> {
         await this.ready;
 
-        let expired: (keyof T)[] = [],
-            result: (keyof T)[] = [];
+        let result: (keyof T)[] = [];
 
-        await this.driver.map(async (raw, key) => {
-            if (key as string === VERSION_KEY) {
-                return;
-            }
-
-            let deserialized = this.cipher === null
-                    ? deserialize<T[keyof T] | TTLEnvelope<T[keyof T]>>(raw)
-                    : await deserialize<T[keyof T] | TTLEnvelope<T[keyof T]>>(raw, this.cipher),
-                unwrapped = unwrap<T[keyof T]>(deserialized);
-
-            if (deserialized === undefined) {
-                return;
-            }
-
-            if (unwrapped.expired) {
-                expired.push(key);
-                return;
-            }
-
-            result.push(key);
-        });
-
-        if (expired.length > 0) {
-            await this.driver.delete(expired);
-        }
+        await this.sweep((key) => { result.push(key); });
 
         return result;
     }
@@ -465,15 +568,10 @@ class Local<T> {
             raw = await this.driver.only(keys),
             result = {} as T;
 
-        for (let [key, value] of raw) {
-            let deserialized = this.cipher === null
-                    ? deserialize<T[keyof T] | TTLEnvelope<T[keyof T]>>(value)
-                    : await deserialize<T[keyof T] | TTLEnvelope<T[keyof T]>>(value, this.cipher),
-                unwrapped = unwrap<T[keyof T]>(deserialized);
+        raw = this.cipher === null ? withoutNull(raw) : await decryptMap(raw, this.cipher);
 
-            if (deserialized === undefined) {
-                continue;
-            }
+        for (let [key, value] of raw) {
+            let unwrapped = unwrap<T[keyof T]>(value);
 
             if (unwrapped.expired) {
                 expired.push(key);
@@ -515,7 +613,7 @@ class Local<T> {
 
         return this.driver.set(
             key,
-            await serialize(unwrapped.value, this.cipher) as T[keyof T]
+            await serialize(protect(unwrapped.value), this.cipher) as T[keyof T]
         );
     }
 
@@ -525,22 +623,13 @@ class Local<T> {
         let entries: [keyof T, unknown][] = [],
             failed: string[] = [],
             fetchKeys = Object.keys(values) as (keyof T)[],
-            oldValues = new Map<keyof T, T[keyof T] | undefined>(),
-            raw = await this.driver.only(fetchKeys);
+            old = await this.driver.peek(fetchKeys);
 
         for (let key of fetchKeys) {
-            let value = raw.get(key),
-                deserialized = this.cipher === null
-                    ? deserialize<T[keyof T] | TTLEnvelope<T[keyof T]>>(value)
-                    : await deserialize<T[keyof T] | TTLEnvelope<T[keyof T]>>(value, this.cipher),
-                unwrapped = unwrap<T[keyof T]>(deserialized);
-
-            oldValues.set(key, deserialized === undefined ? undefined : unwrapped.value);
-
             try {
                 entries.push([
                     key,
-                    await serialize(values[key], this.cipher)
+                    await serialize(protect(values[key]), this.cipher)
                 ]);
             }
             catch {
@@ -551,6 +640,12 @@ class Local<T> {
         if (entries.length > 0) {
             await this.driver.replace(entries as [keyof T, T[keyof T]][]);
         }
+
+        if (!this.watched()) {
+            return failed;
+        }
+
+        let oldValues = previous(this.cipher === null ? withoutNull(old()) : await decryptMap(old(), this.cipher));
 
         for (let i = 0, n = entries.length; i < n; i++) {
             let key = entries[i][0];
@@ -587,7 +682,7 @@ class Local<T> {
                 stored = await serialize(envelope, this.cipher) as T[keyof T];
             }
             else {
-                stored = await serialize(value, this.cipher) as T[keyof T];
+                stored = await serialize(protect(value), this.cipher) as T[keyof T];
             }
 
             let result = await this.driver.set(key, stored as T[keyof T]);
@@ -640,7 +735,7 @@ class Local<T> {
             return -1;
         }
 
-        if (!isEnvelope(deserialized)) {
+        if (!isEnvelope(deserialized) || deserialized.__e === NEVER) {
             return -1;
         }
 
