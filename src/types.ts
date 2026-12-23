@@ -6,9 +6,14 @@ interface Driver<T> {
     clear(): Promise<void>;
     delete(keys: (keyof T)[]): Promise<void>;
     get(key: keyof T): Promise<T[keyof T] | undefined>;
-    map(fn: (value: T[keyof T], key: keyof T, i: number) => void | Promise<void>): Promise<void>;
+    // `stopped` is checked before each entry, iteration ends once it returns true
+    map(fn: (value: T[keyof T], key: keyof T, i: number) => void | Promise<void>, stopped?: () => boolean): Promise<void>;
     only(keys: (keyof T)[]): Promise<Map<keyof T, T[keyof T]>>;
+    // Same as `only`, but values are captured now and parsed only if the returned function is called
+    peek(keys: (keyof T)[]): Promise<() => Map<keyof T, T[keyof T]>>;
     replace(entries: [keyof T, T[keyof T]][]): Promise<void>;
+    // Visits every non-null entry, `read` returns the stored value
+    scan(fn: (key: keyof T, expires: number, read: () => T[keyof T]) => void): Promise<void>;
     set(key: keyof T, value: T[keyof T]): Promise<boolean>;
 }
 
