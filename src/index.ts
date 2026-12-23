@@ -141,6 +141,7 @@ class Local<T> {
         this.globals = new Set();
         this.listeners = new Map();
 
+        // oxlint-disable-next-line typescript/no-useless-default-assignment -- callers without types can leave the version out
         let { migrations, name, version = 1 } = options;
 
         this.version = version;

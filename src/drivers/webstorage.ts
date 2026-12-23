@@ -44,7 +44,7 @@ class WebStorageDriver<T> implements Driver<T> {
 
             return JSON.parse(value);
         }
-        catch {
+        catch (_unreadable) {
             return undefined;
         }
     }

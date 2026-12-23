@@ -58,7 +58,7 @@ class IndexedDBDriver<T> implements Driver<T> {
             result = {} as T;
 
         for (let i = 0, n = keys.length; i < n; i++) {
-            result[keys[i] as keyof T] = values[i];
+            result[keys[i] as keyof T] = values[i] as T[keyof T];
         }
 
         return result;
@@ -90,7 +90,7 @@ class IndexedDBDriver<T> implements Driver<T> {
         let db = await this.connection,
             store = db.transaction(this.name, 'readonly').objectStore(this.name);
 
-        return promisify(store.get(key as IDBValidKey));
+        return promisify(store.get(key as IDBValidKey) as IDBRequest<T[keyof T] | undefined>);
     }
 
     async map(fn: (value: T[keyof T], key: keyof T, i: number) => void | Promise<void>): Promise<void> {
@@ -106,7 +106,7 @@ class IndexedDBDriver<T> implements Driver<T> {
                 let c = cursor.result;
 
                 if (c) {
-                    await fn(c.value, c.key as keyof T, i++);
+                    await fn(c.value as T[keyof T], c.key as keyof T, i++);
                     c.continue();
                 }
                 else {
@@ -124,7 +124,7 @@ class IndexedDBDriver<T> implements Driver<T> {
 
         await Promise.all(
             keys.map((key) =>
-                promisify(store.get(key as IDBValidKey)).then((value) => {
+                promisify(store.get(key as IDBValidKey) as IDBRequest<T[keyof T] | undefined>).then((value) => {
                     if (value !== undefined) {
                         results.set(key, value);
                     }
