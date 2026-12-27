@@ -53,7 +53,7 @@ function connect(name: string, version: number): Promise<IDBDatabase> {
 // abort the transaction, which fires neither `complete` nor `error`.
 function finished(tx: IDBTransaction): Promise<void> {
     return new Promise((resolve, reject) => {
-        tx.onabort = () => reject(tx.error ?? new Error('Web Storage: the transaction was aborted'));
+        tx.onabort = () => reject(tx.error ?? new Error('@esportsplus/web-storage: the transaction was aborted'));
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
     });

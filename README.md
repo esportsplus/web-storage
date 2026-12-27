@@ -89,13 +89,22 @@ await store.clear();
 Clears, deletes and sets in one step. Either all of it is saved or, if the promise rejects, nothing.
 
 ```typescript
-await store.transaction({ delete: ['preferences'], set: { name: 'bob' } });
+await store.transaction((tx) => {
+    tx.delete('preferences');
+    tx.set('name', 'bob');
+    tx.set('session', token, { ttl: 3600000 });
+});
 
 // Replace the whole content
-await store.transaction({ clear: true, set: { name: 'bob' } });
+await store.transaction((tx) => {
+    tx.clear();
+    tx.set('name', 'bob');
+});
 ```
 
-IndexedDB does this in one transaction of its own. In localStorage and sessionStorage, one that doesn't fit is undone.
+The writes count in the order you make them. If the callback throws, nothing is saved and the promise rejects with its error.
+
+The callback only writes and can't be `async`. Read what you need before it: another tab can write in between.
 
 ### Destroy
 

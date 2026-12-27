@@ -70,6 +70,10 @@ function notify<T>(
     }
 }
 
+function envelop<V>(value: V, options?: SetOptions): TTLEnvelope<V> | V {
+    return options?.ttl != null && options.ttl > 0 ? { __e: Date.now() + options.ttl, __v: value } : value;
+}
+
 function unwrap<V>(value: unknown): { expired: boolean; hasTTL: boolean; value: V } {
     if (isEnvelope<V>(value)) {
         return {
@@ -223,38 +227,90 @@ class Local<T> {
         return result;
     }
 
-    /** Saves all of it or, if it rejects, nothing. */
-    async transaction({ clear = false, delete: remove = [], set = {} }: Transaction<T>): Promise<void> {
+    /** Saves all that the callback writes or, if it rejects, nothing. The callback can't wait for anything. */
+    async transaction(callback: (tx: Transaction<T>) => void): Promise<void> {
+        let cleared = false,
+            open = true,
+            // The last write of each key, in the order in which they were made.
+            writes = new Map<keyof T, { stored: unknown; value: T[keyof T] } | null>();
+
+        const checkOpen = () => {
+            if (!open) {
+                throw new Error('@esportsplus/web-storage: the transaction is over, as its callback has returned');
+            }
+        };
+
+        const write = (key: keyof T, entry: { stored: unknown; value: T[keyof T] } | null) => {
+            checkOpen();
+            writes.delete(key);
+            writes.set(key, entry);
+        };
+
+        let result: unknown;
+
+        try {
+            result = callback({
+                clear: () => {
+                    checkOpen();
+                    cleared = true;
+                    writes.clear();
+                },
+                delete: (...keys) => {
+                    for (let i = 0, n = keys.length; i < n; i++) {
+                        write(keys[i], null);
+                    }
+                },
+                set: (key, value, options) => write(key, { stored: envelop(value, options), value })
+            });
+        }
+        finally {
+            open = false;
+        }
+
+        if (result instanceof Promise) {
+            // It fails at its next write, and nobody waits for it.
+            result.catch(() => {});
+
+            throw new Error('@esportsplus/web-storage: the callback of a transaction can\'t be async');
+        }
+
         await this.ready;
 
         let entries: [keyof T, T[keyof T]][] = [],
             heard = this.isHeard(),
-            keys = Object.keys(set) as (keyof T)[],
-            old = {} as Partial<T>;
+            old = {} as Partial<T>,
+            remove: (keyof T)[] = [];
 
-        for (let i = 0, n = keys.length; i < n; i++) {
-            entries.push([keys[i], await serialize(set[keys[i]], this.cipher) as T[keyof T]]);
+        for (let [key, entry] of writes) {
+            if (entry === null) {
+                remove.push(key);
+            }
+            else {
+                entries.push([key, await serialize(entry.stored, this.cipher) as T[keyof T]]);
+            }
         }
 
         if (heard) {
-            old = clear ? await this.all() : await this.only(...remove, ...keys);
+            old = cleared ? await this.all() : await this.only(...writes.keys());
         }
 
-        if (clear) {
+        if (cleared) {
             entries.push([VERSION_KEY as keyof T, this.version as T[keyof T]]);
         }
 
-        await this.driver.transaction({ clear, remove, set: entries });
+        await this.driver.transaction({ clear: cleared, remove, set: entries });
 
         if (heard) {
-            for (let key of new Set<keyof T>([...(clear ? Object.keys(old) as (keyof T)[] : []), ...remove])) {
-                if (!Object.hasOwn(set, key)) {
-                    notify(this.globals, this.listeners, key, undefined, old[key as keyof T]);
+            if (cleared) {
+                for (let key in old) {
+                    if (!writes.has(key)) {
+                        notify(this.globals, this.listeners, key, undefined, old[key]);
+                    }
                 }
             }
 
-            for (let i = 0, n = keys.length; i < n; i++) {
-                notify(this.globals, this.listeners, keys[i], set[keys[i]], old[keys[i]]);
+            for (let [key, entry] of writes) {
+                notify(this.globals, this.listeners, key, entry?.value, old[key]);
             }
         }
     }
@@ -625,8 +681,7 @@ class Local<T> {
 
         try {
             let hasSubscribers = this.globals.size > 0 || (this.listeners.get(key)?.size ?? 0) > 0,
-                oldValue: T[keyof T] | undefined,
-                stored: T[keyof T] | string;
+                oldValue: T[keyof T] | undefined;
 
             if (hasSubscribers) {
                 let raw = await this.driver.get(key),
@@ -637,19 +692,8 @@ class Local<T> {
                 oldValue = oldDeserialized === undefined ? undefined : unwrap<T[keyof T]>(oldDeserialized).value;
             }
 
-            if (options?.ttl != null && options.ttl > 0) {
-                let envelope: TTLEnvelope<T[keyof T]> = {
-                    __e: Date.now() + options.ttl,
-                    __v: value
-                };
-
-                stored = await serialize(envelope, this.cipher) as T[keyof T];
-            }
-            else {
-                stored = await serialize(value, this.cipher) as T[keyof T];
-            }
-
-            let result = await this.driver.set(key, stored as T[keyof T]);
+            let stored = await serialize(envelop(value, options), this.cipher),
+                result = await this.driver.set(key, stored as T[keyof T]);
 
             if (hasSubscribers) {
                 notify(this.globals, this.listeners, key, value, oldValue);

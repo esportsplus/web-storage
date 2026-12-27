@@ -2,11 +2,10 @@ import { DriverType } from './constants';
 
 
 type Transaction<T> = {
-    /** Deletes everything else first. */
-    clear?: boolean;
-    delete?: (keyof T)[];
-    /** Wins over `delete` for the same key. */
-    set?: Partial<T>;
+    /** Deletes everything, also what the transaction has set so far. */
+    clear(): void;
+    delete(...keys: (keyof T)[]): void;
+    set<K extends keyof T>(key: K, value: T[K], options?: SetOptions): void;
 };
 
 interface Driver<T> {
@@ -22,6 +21,7 @@ interface Driver<T> {
     set(key: keyof T, value: T[keyof T]): Promise<boolean>;
 }
 
+// Clears first. A key is in `remove` or in `set`, never in both.
 type DriverTransaction<T> = {
     clear: boolean;
     remove: (keyof T)[];

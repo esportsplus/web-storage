@@ -30,23 +30,73 @@ for (let [label, driver] of DRIVERS) {
             let store = create(driver);
 
             await store.replace({ age: 1, name: 'a' });
-            await store.transaction({ delete: ['age'], set: { name: 'b', tags: ['x'] } });
+            await store.transaction((tx) => {
+                tx.delete('age');
+                tx.set('name', 'b');
+                tx.set('tags', ['x']);
+            });
             expect(await store.all()).toEqual({ name: 'b', tags: ['x'] });
         });
 
-        it('sets a key that it also deletes', async () => {
+        it('counts the last write of a key', async () => {
             let store = create(driver);
 
-            await store.set('name', 'a');
-            await store.transaction({ delete: ['name'], set: { name: 'b' } });
-            expect(await store.get('name')).toBe('b');
+            await store.replace({ age: 1, name: 'a' });
+            await store.transaction((tx) => {
+                tx.delete('name');
+                tx.set('name', 'b');
+                tx.set('age', 2);
+                tx.delete('age');
+            });
+            expect(await store.all()).toEqual({ name: 'b' });
         });
 
-        it('replaces everything with `clear`', async () => {
+        it('sets a key with a ttl', async () => {
+            let store = create(driver);
+
+            await store.transaction((tx) => {
+                tx.set('age', 1);
+                tx.set('name', 'a', { ttl: 60_000 });
+            });
+            expect(await store.get('name')).toBe('a');
+            expect(await store.ttl('name')).toBeGreaterThan(50_000);
+            expect(await store.ttl('age')).toBe(-1);
+        });
+
+        it('saves nothing if the callback throws, is async or has written nothing', async () => {
+            let calls = 0,
+                late: Promise<void> | undefined,
+                store = create(driver);
+
+            await store.set('name', 'a');
+            store.subscribe(() => { calls++; });
+
+            await expect(store.transaction((tx) => {
+                tx.clear();
+                throw new Error('mine');
+            })).rejects.toThrow('mine');
+
+            await expect(store.transaction((tx) => late = (async () => {
+                tx.set('name', 'b');
+                await null;
+                tx.set('age', 1);
+            })())).rejects.toThrow('async');
+            await expect(late).rejects.toThrow('is over');
+
+            await store.transaction(() => {});
+            expect(await store.all()).toEqual({ name: 'a' });
+            expect(calls).toBe(0);
+        });
+
+        it('replaces everything with clear(), also what it has set before', async () => {
             let store = create(driver);
 
             await store.replace({ age: 1, tags: ['x'] });
-            await store.transaction({ clear: true, set: { name: 'b' } });
+            await store.transaction((tx) => {
+                tx.set('age', 2);
+                tx.clear();
+                tx.set('name', 'b');
+            });
             expect(await store.all()).toEqual({ name: 'b' });
             expect(await store.count()).toBe(1);
         });
@@ -57,10 +107,16 @@ for (let [label, driver] of DRIVERS) {
 
             await store.replace({ age: 1, name: 'a', tags: ['x'] });
             store.subscribe((key, value, old) => { calls.push([key, value, old]); });
-            await store.transaction({ delete: ['age', 'name'], set: { name: 'b' } });
+            await store.transaction((tx) => {
+                tx.delete('age', 'name');
+                tx.set('name', 'b');
+            });
             expect(calls).toEqual([['age', undefined, 1], ['name', 'b', 'a']]);
             calls.length = 0;
-            await store.transaction({ clear: true, set: { name: 'c' } });
+            await store.transaction((tx) => {
+                tx.clear();
+                tx.set('name', 'c');
+            });
             expect(calls).toEqual([['tags', undefined, ['x']], ['name', 'c', 'b']]);
         });
 
@@ -68,7 +124,7 @@ for (let [label, driver] of DRIVERS) {
             let name = 'transaction-secret-' + label,
                 store = create(driver, 'secret', name);
 
-            await store.transaction({ set: { name: 'alice' } });
+            await store.transaction((tx) => { tx.set('name', 'alice'); });
             expect(await store.get('name')).toBe('alice');
             expect(await create(driver, undefined, name).get('name')).not.toBe('alice');
         });
@@ -91,7 +147,11 @@ describe('a transaction that fails', () => {
         let store = create(DriverType.IndexedDB);
 
         await store.replace({ age: 1, name: 'a' });
-        await expect(store.transaction({ clear: true, set: { name: 'b', other: () => {} } })).rejects.toThrow();
+        await expect(store.transaction((tx) => {
+            tx.clear();
+            tx.set('name', 'b');
+            tx.set('other', () => {});
+        })).rejects.toThrow();
         expect(await store.all()).toEqual({ age: 1, name: 'a' });
     });
 
@@ -111,7 +171,10 @@ describe('a transaction that fails', () => {
             return tx;
         });
 
-        await expect(store.transaction({ delete: ['age'], set: { name: 'b' } })).rejects.toThrow();
+        await expect(store.transaction((tx) => {
+            tx.delete('age');
+            tx.set('name', 'b');
+        })).rejects.toThrow();
         await expect(store.replace({ name: 'b' })).rejects.toThrow();
         await expect(store.delete('age')).rejects.toThrow();
         expect(await store.set('name', 'b')).toBe(false);
@@ -135,7 +198,11 @@ describe('a transaction that fails', () => {
             set(key, value);
         });
 
-        await expect(store.transaction({ clear: true, set: { name: 'b', tags: ['x'] } })).rejects.toThrow('Quota');
+        await expect(store.transaction((tx) => {
+            tx.clear();
+            tx.set('name', 'b');
+            tx.set('tags', ['x']);
+        })).rejects.toThrow('Quota');
         vi.restoreAllMocks();
         expect(await store.all()).toEqual({ age: 1, name: 'a' });
         expect(told).toBe(0);
