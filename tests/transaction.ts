@@ -30,10 +30,10 @@ for (let [label, driver] of DRIVERS) {
             let store = create(driver);
 
             await store.replace({ age: 1, name: 'a' });
-            await store.transaction((tx) => {
-                tx.delete('age');
-                tx.set('name', 'b');
-                tx.set('tags', ['x']);
+            await store.transaction(() => {
+                store.delete('age');
+                store.set('name', 'b');
+                store.set('tags', ['x']);
             });
             expect(await store.all()).toEqual({ name: 'b', tags: ['x'] });
         });
@@ -42,11 +42,11 @@ for (let [label, driver] of DRIVERS) {
             let store = create(driver);
 
             await store.replace({ age: 1, name: 'a' });
-            await store.transaction((tx) => {
-                tx.delete('name');
-                tx.set('name', 'b');
-                tx.set('age', 2);
-                tx.delete('age');
+            await store.transaction(() => {
+                store.delete('name');
+                store.set('name', 'b');
+                store.set('age', 2);
+                store.delete('age');
             });
             expect(await store.all()).toEqual({ name: 'b' });
         });
@@ -54,9 +54,9 @@ for (let [label, driver] of DRIVERS) {
         it('sets a key with a ttl', async () => {
             let store = create(driver);
 
-            await store.transaction((tx) => {
-                tx.set('age', 1);
-                tx.set('name', 'a', { ttl: 60_000 });
+            await store.transaction(() => {
+                store.set('age', 1);
+                store.set('name', 'a', { ttl: 60_000 });
             });
             expect(await store.get('name')).toBe('a');
             expect(await store.ttl('name')).toBeGreaterThan(50_000);
@@ -65,23 +65,21 @@ for (let [label, driver] of DRIVERS) {
 
         it('saves nothing if the callback throws, is async or has written nothing', async () => {
             let calls = 0,
-                late: Promise<void> | undefined,
                 store = create(driver);
 
             await store.set('name', 'a');
             store.subscribe(() => { calls++; });
 
-            await expect(store.transaction((tx) => {
-                tx.clear();
+            await expect(store.transaction(() => {
+                store.clear();
                 throw new Error('mine');
             })).rejects.toThrow('mine');
 
-            await expect(store.transaction((tx) => late = (async () => {
-                tx.set('name', 'b');
+            // What comes after its first `await` is a write of its own.
+            await expect(store.transaction(async () => {
+                void store.set('name', 'b');
                 await null;
-                tx.set('age', 1);
-            })())).rejects.toThrow('async');
-            await expect(late).rejects.toThrow('is over');
+            })).rejects.toThrow('async');
 
             await store.transaction(() => {});
             expect(await store.all()).toEqual({ name: 'a' });
@@ -92,13 +90,57 @@ for (let [label, driver] of DRIVERS) {
             let store = create(driver);
 
             await store.replace({ age: 1, tags: ['x'] });
-            await store.transaction((tx) => {
-                tx.set('age', 2);
-                tx.clear();
-                tx.set('name', 'b');
+            await store.transaction(() => {
+                store.set('age', 2);
+                store.clear();
+                store.set('name', 'b');
             });
             expect(await store.all()).toEqual({ name: 'b' });
             expect(await store.count()).toBe(1);
+        });
+
+        it('takes replace(), and a callback that returns its last write', async () => {
+            let store = create(driver);
+
+            await store.set('tags', ['x']);
+            await store.transaction(() => {
+                store.set('age', 1);
+                store.replace({ age: 2, name: 'a' });
+                store.delete('tags');
+            });
+            expect(await store.all()).toEqual({ age: 2, name: 'a' });
+            await store.transaction(() => store.set('age', 3));
+            await store.transaction(() => store.delete('name'));
+            expect(await store.all()).toEqual({ age: 3 });
+        });
+
+        it('fails if the callback reads or begins another transaction, even if it hides the error', async () => {
+            let store = create(driver);
+
+            await store.set('name', 'a');
+
+            for (let read of [() => store.get('name'), () => store.all(), () => store.persist('name'), () => store.destroy(), () => store.transaction(() => {})]) {
+                await expect(store.transaction(() => {
+                    store.set('name', 'b');
+                    read().catch(() => {});
+                })).rejects.toThrow('only set, delete, replace and clear');
+            }
+
+            expect(await store.all()).toEqual({ name: 'a' });
+        });
+
+        it('leaves out what others write at the same time', async () => {
+            let store = create(driver),
+                before = store.set('tags', ['x']),
+                failed = store.transaction(() => {
+                    store.set('name', 'b');
+                    throw new Error('mine');
+                }),
+                after = store.set('age', 1);
+
+            await expect(failed).rejects.toThrow('mine');
+            await Promise.all([before, after]);
+            expect(await store.all()).toEqual({ age: 1, tags: ['x'] });
         });
 
         it('tells subscribers of each key once, with the old value', async () => {
@@ -107,15 +149,15 @@ for (let [label, driver] of DRIVERS) {
 
             await store.replace({ age: 1, name: 'a', tags: ['x'] });
             store.subscribe((key, value, old) => { calls.push([key, value, old]); });
-            await store.transaction((tx) => {
-                tx.delete('age', 'name');
-                tx.set('name', 'b');
+            await store.transaction(() => {
+                store.delete('age', 'name');
+                store.set('name', 'b');
             });
             expect(calls).toEqual([['age', undefined, 1], ['name', 'b', 'a']]);
             calls.length = 0;
-            await store.transaction((tx) => {
-                tx.clear();
-                tx.set('name', 'c');
+            await store.transaction(() => {
+                store.clear();
+                store.set('name', 'c');
             });
             expect(calls).toEqual([['tags', undefined, ['x']], ['name', 'c', 'b']]);
         });
@@ -124,7 +166,7 @@ for (let [label, driver] of DRIVERS) {
             let name = 'transaction-secret-' + label,
                 store = create(driver, 'secret', name);
 
-            await store.transaction((tx) => { tx.set('name', 'alice'); });
+            await store.transaction(() => { store.set('name', 'alice'); });
             expect(await store.get('name')).toBe('alice');
             expect(await create(driver, undefined, name).get('name')).not.toBe('alice');
         });
@@ -147,10 +189,10 @@ describe('a transaction that fails', () => {
         let store = create(DriverType.IndexedDB);
 
         await store.replace({ age: 1, name: 'a' });
-        await expect(store.transaction((tx) => {
-            tx.clear();
-            tx.set('name', 'b');
-            tx.set('other', () => {});
+        await expect(store.transaction(() => {
+            store.clear();
+            store.set('name', 'b');
+            store.set('other', () => {});
         })).rejects.toThrow();
         expect(await store.all()).toEqual({ age: 1, name: 'a' });
     });
@@ -171,9 +213,9 @@ describe('a transaction that fails', () => {
             return tx;
         });
 
-        await expect(store.transaction((tx) => {
-            tx.delete('age');
-            tx.set('name', 'b');
+        await expect(store.transaction(() => {
+            store.delete('age');
+            store.set('name', 'b');
         })).rejects.toThrow();
         await expect(store.replace({ name: 'b' })).rejects.toThrow();
         await expect(store.delete('age')).rejects.toThrow();
@@ -198,10 +240,10 @@ describe('a transaction that fails', () => {
             set(key, value);
         });
 
-        await expect(store.transaction((tx) => {
-            tx.clear();
-            tx.set('name', 'b');
-            tx.set('tags', ['x']);
+        await expect(store.transaction(() => {
+            store.clear();
+            store.set('name', 'b');
+            store.set('tags', ['x']);
         })).rejects.toThrow('Quota');
         vi.restoreAllMocks();
         expect(await store.all()).toEqual({ age: 1, name: 'a' });

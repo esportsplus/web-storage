@@ -135,7 +135,10 @@ class Local<T> {
 
     private listeners: Map<keyof T, Set<KeyCallback<T>>>;
 
-    private ready: Promise<void>;
+    private opened: Promise<void>;
+
+    // Only set while the callback of a transaction runs. That is synchronous, so nobody else's calls can get into it.
+    private tx: Transaction<T> | null = null;
 
     private version: number;
 
@@ -168,11 +171,23 @@ class Local<T> {
             : Promise.resolve();
 
         if (migrations) {
-            this.ready = init.then(() => migrate(this.driver, migrations, version));
+            this.opened = init.then(() => migrate(this.driver, migrations, version));
         }
         else {
-            this.ready = init;
+            this.opened = init;
         }
+    }
+
+
+    // Every method that can't be part of a transaction waits for this.
+    private get ready(): Promise<void> {
+        if (this.tx) {
+            this.tx.error ??= new Error('@esportsplus/web-storage: only set, delete, replace and clear work in a transaction');
+
+            throw this.tx.error;
+        }
+
+        return this.opened;
     }
 
 
@@ -227,56 +242,34 @@ class Local<T> {
         return result;
     }
 
-    /** Saves all that the callback writes or, if it rejects, nothing. The callback can't wait for anything. */
-    async transaction(callback: (tx: Transaction<T>) => void): Promise<void> {
-        let cleared = false,
-            open = true,
-            // The last write of each key, in the order in which they were made.
-            writes = new Map<keyof T, { stored: unknown; value: T[keyof T] } | null>();
+    /** Saves everything that the callback sets, deletes, replaces and clears, or nothing if it rejects. The callback can't
+     * read or be async. */
+    async transaction(callback: () => unknown): Promise<void> {
+        let opened = this.ready,
+            tx: Transaction<T> = { cleared: false, writes: new Map() };
 
-        const checkOpen = () => {
-            if (!open) {
-                throw new Error('@esportsplus/web-storage: the transaction is over, as its callback has returned');
-            }
-        };
-
-        const write = (key: keyof T, entry: { stored: unknown; value: T[keyof T] } | null) => {
-            checkOpen();
-            writes.delete(key);
-            writes.set(key, entry);
-        };
-
-        let result: unknown;
+        this.tx = tx;
 
         try {
-            result = callback({
-                clear: () => {
-                    checkOpen();
-                    cleared = true;
-                    writes.clear();
-                },
-                delete: (...keys) => {
-                    for (let i = 0, n = keys.length; i < n; i++) {
-                        write(keys[i], null);
-                    }
-                },
-                set: (key, value, options) => write(key, { stored: envelop(value, options), value })
-            });
+            let result = callback();
+
+            if (result instanceof Promise && result !== tx.returned) {
+                result.catch(() => {});
+                tx.error ??= new Error('@esportsplus/web-storage: the callback of a transaction can\'t be async, as what it writes after its first await is not part of it');
+            }
         }
         finally {
-            open = false;
+            this.tx = null;
         }
 
-        if (result instanceof Promise) {
-            // It fails at its next write, and nobody waits for it.
-            result.catch(() => {});
-
-            throw new Error('@esportsplus/web-storage: the callback of a transaction can\'t be async');
+        if (tx.error) {
+            throw tx.error;
         }
 
-        await this.ready;
+        await opened;
 
-        let entries: [keyof T, T[keyof T]][] = [],
+        let { cleared, writes } = tx,
+            entries: [keyof T, T[keyof T]][] = [],
             heard = this.isHeard(),
             old = {} as Partial<T>,
             remove: (keyof T)[] = [];
@@ -315,7 +308,18 @@ class Local<T> {
         }
     }
 
-    async clear(): Promise<void> {
+    clear(): Promise<void> {
+        if (this.tx) {
+            this.tx.cleared = true;
+            this.tx.writes.clear();
+
+            return this.written(this.tx, undefined);
+        }
+
+        return this.clearNow();
+    }
+
+    private async clearNow(): Promise<void> {
         await this.ready;
 
         let allData = await this.all(),
@@ -395,7 +399,19 @@ class Local<T> {
         return total;
     }
 
-    async delete(...keys: (keyof T)[]): Promise<void> {
+    delete(...keys: (keyof T)[]): Promise<void> {
+        if (this.tx) {
+            for (let i = 0, n = keys.length; i < n; i++) {
+                this.write(this.tx, keys[i], null);
+            }
+
+            return this.written(this.tx, undefined);
+        }
+
+        return this.deleteNow(keys);
+    }
+
+    private async deleteNow(keys: (keyof T)[]): Promise<void> {
         await this.ready;
 
         let oldValues = new Map<keyof T, T[keyof T] | undefined>(),
@@ -633,7 +649,19 @@ class Local<T> {
         );
     }
 
-    async replace(values: Partial<T>): Promise<string[]> {
+    replace(values: Partial<T>): Promise<string[]> {
+        if (this.tx) {
+            for (let key of Object.keys(values) as (keyof T)[]) {
+                this.write(this.tx, key, { stored: values[key], value: values[key] });
+            }
+
+            return this.written(this.tx, []);
+        }
+
+        return this.replaceNow(values);
+    }
+
+    private async replaceNow(values: Partial<T>): Promise<string[]> {
         await this.ready;
 
         let entries: [keyof T, unknown][] = [],
@@ -676,7 +704,17 @@ class Local<T> {
         return failed;
     }
 
-    async set(key: keyof T, value: T[keyof T], options?: SetOptions): Promise<boolean> {
+    set(key: keyof T, value: T[keyof T], options?: SetOptions): Promise<boolean> {
+        if (this.tx) {
+            this.write(this.tx, key, { stored: envelop(value, options), value });
+
+            return this.written(this.tx, true);
+        }
+
+        return this.setNow(key, value, options);
+    }
+
+    private async setNow(key: keyof T, value: T[keyof T], options?: SetOptions): Promise<boolean> {
         await this.ready;
 
         try {
@@ -704,6 +742,20 @@ class Local<T> {
         catch {
             return false;
         }
+    }
+
+    private write(tx: Transaction<T>, key: keyof T, entry: { stored: unknown; value: T[keyof T] | undefined } | null): void {
+        // Last in the order, too.
+        tx.writes.delete(key);
+        tx.writes.set(key, entry);
+    }
+
+    private written<R>(tx: Transaction<T>, value: R): Promise<R> {
+        let returned = Promise.resolve(value);
+
+        tx.returned = returned;
+
+        return returned;
     }
 
     subscribe(callback: GlobalCallback<T>): () => void;
@@ -763,5 +815,4 @@ export default <T>(options: Options, secret?: string) => {
     return new Local<T>(options, secret);
 };
 export { DriverType } from './constants';
-export type { Transaction } from './types';
 export type { Local };

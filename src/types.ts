@@ -1,11 +1,14 @@
 import { DriverType } from './constants';
 
 
+// What the callback of a transaction has written so far.
 type Transaction<T> = {
-    /** Deletes everything, also what the transaction has set so far. */
-    clear(): void;
-    delete(...keys: (keyof T)[]): void;
-    set<K extends keyof T>(key: K, value: T[K], options?: SetOptions): void;
+    cleared: boolean;
+    error?: Error;
+    /** What the last write returned. A callback may return it, as in `() => store.set('a', 1)`. */
+    returned?: Promise<unknown>;
+    /** The last write of each key, in the order in which they were made. `null` deletes. */
+    writes: Map<keyof T, { stored: unknown; value: T[keyof T] | undefined } | null>;
 };
 
 interface Driver<T> {

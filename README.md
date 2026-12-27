@@ -89,22 +89,22 @@ await store.clear();
 Clears, deletes and sets in one step. Either all of it is saved or, if the promise rejects, nothing.
 
 ```typescript
-await store.transaction((tx) => {
-    tx.delete('preferences');
-    tx.set('name', 'bob');
-    tx.set('session', token, { ttl: 3600000 });
+await store.transaction(() => {
+    store.delete('preferences');
+    store.set('name', 'bob');
+    store.set('session', token, { ttl: 3600000 });
 });
 
 // Replace the whole content
-await store.transaction((tx) => {
-    tx.clear();
-    tx.set('name', 'bob');
+await store.transaction(() => {
+    store.clear();
+    store.set('name', 'bob');
 });
 ```
 
 The writes count in the order you make them. If the callback throws, nothing is saved and the promise rejects with its error.
 
-The callback only writes and can't be `async`. Read what you need before it: another tab can write in between.
+In the callback you can use `set`, `delete`, `replace` and `clear`, without `await`. Anything else makes the transaction reject, also an `async` callback, as what it writes after its first `await` would be saved on its own. Read what you need before the transaction: another tab can write in between.
 
 ### Destroy
 
