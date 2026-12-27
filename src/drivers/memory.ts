@@ -1,4 +1,4 @@
-import type { Driver } from '~/types';
+import type { Driver, DriverTransaction } from '~/types';
 
 
 let stores = new Map<string, Map<unknown, unknown>>();
@@ -32,6 +32,20 @@ class MemoryDriver<T> implements Driver<T> {
         return result;
     }
 
+    async transaction({ clear, remove, set }: DriverTransaction<T>): Promise<void> {
+        if (clear) {
+            this.store.clear();
+        }
+
+        for (let i = 0, n = remove.length; i < n; i++) {
+            this.store.delete(remove[i]);
+        }
+
+        for (let i = 0, n = set.length; i < n; i++) {
+            this.store.set(set[i][0], set[i][1]);
+        }
+    }
+
     async clear(): Promise<void> {
         this.store.clear();
     }
@@ -40,6 +54,10 @@ class MemoryDriver<T> implements Driver<T> {
         for (let i = 0, n = keys.length; i < n; i++) {
             this.store.delete(keys[i]);
         }
+    }
+
+    async destroy(): Promise<void> {
+        this.store.clear();
     }
 
     async get(key: keyof T): Promise<T[keyof T] | undefined> {

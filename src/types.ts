@@ -1,16 +1,32 @@
 import { DriverType } from './constants';
 
 
+type Transaction<T> = {
+    /** Deletes everything else first. */
+    clear?: boolean;
+    delete?: (keyof T)[];
+    /** Wins over `delete` for the same key. */
+    set?: Partial<T>;
+};
+
 interface Driver<T> {
     all(): Promise<T>;
+    transaction(transaction: DriverTransaction<T>): Promise<void>;
     clear(): Promise<void>;
     delete(keys: (keyof T)[]): Promise<void>;
+    destroy(): Promise<void>;
     get(key: keyof T): Promise<T[keyof T] | undefined>;
     map(fn: (value: T[keyof T], key: keyof T, i: number) => void | Promise<void>): Promise<void>;
     only(keys: (keyof T)[]): Promise<Map<keyof T, T[keyof T]>>;
     replace(entries: [keyof T, T[keyof T]][]): Promise<void>;
     set(key: keyof T, value: T[keyof T]): Promise<boolean>;
 }
+
+type DriverTransaction<T> = {
+    clear: boolean;
+    remove: (keyof T)[];
+    set: [keyof T, T[keyof T]][];
+};
 
 type Filter<T> = (data: { i: number; key: keyof T; stop: VoidFunction; value: T[keyof T] }) => boolean | Promise<boolean>;
 
@@ -42,4 +58,4 @@ type GlobalCallback<T> = (key: keyof T, newValue: T[keyof T] | undefined, oldVal
 type KeyCallback<T, K extends keyof T = keyof T> = (newValue: T[K] | undefined, oldValue: T[K] | undefined) => void;
 
 
-export type { Driver, Filter, GlobalCallback, KeyCallback, MigrationFn, Options, SetOptions, TTLEnvelope };
+export type { Driver, DriverTransaction, Filter, GlobalCallback, KeyCallback, MigrationFn, Options, SetOptions, Transaction, TTLEnvelope };

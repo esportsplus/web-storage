@@ -84,6 +84,28 @@ let keys = await store.keys();
 await store.clear();
 ```
 
+### Transaction
+
+Clears, deletes and sets in one step. Either all of it is saved or, if the promise rejects, nothing.
+
+```typescript
+await store.transaction({ delete: ['preferences'], set: { name: 'bob' } });
+
+// Replace the whole content
+await store.transaction({ clear: true, set: { name: 'bob' } });
+```
+
+IndexedDB does this in one transaction of its own. In localStorage and sessionStorage, one that doesn't fit is undone.
+
+### Destroy
+
+```typescript
+// Delete the storage itself, such as the IndexedDB database
+await store.destroy();
+```
+
+Subscribers are not told. If another tab uses the same database, its connection closes and opens again at the next use.
+
 ### Iteration
 
 ```typescript
@@ -153,7 +175,7 @@ let unsubscribe = store.subscribe((key, newValue, oldValue) => {
 unsubscribe();
 ```
 
-Fires after: `set`, `delete`, `replace`, `clear`, `cleanup`.
+Fires after: `set`, `delete`, `replace`, `transaction`, `clear`, `cleanup`.
 
 
 ## Migrations

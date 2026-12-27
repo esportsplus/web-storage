@@ -6,7 +6,7 @@ import { MemoryDriver } from '~/drivers/memory';
 import { SessionStorageDriver } from '~/drivers/sessionstorage';
 
 import type { Cipher } from '@esportsplus/utilities';
-import type { Driver, Filter, GlobalCallback, KeyCallback, MigrationFn, Options, SetOptions, TTLEnvelope } from './types';
+import type { Driver, Filter, GlobalCallback, KeyCallback, MigrationFn, Options, SetOptions, Transaction, TTLEnvelope } from './types';
 
 
 const VERSION_KEY = '__version__';
@@ -172,6 +172,21 @@ class Local<T> {
     }
 
 
+    private isHeard(): boolean {
+        if (this.globals.size > 0) {
+            return true;
+        }
+
+        for (let set of this.listeners.values()) {
+            if (set.size > 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+
     async all(): Promise<T> {
         await this.ready;
 
@@ -206,6 +221,42 @@ class Local<T> {
         }
 
         return result;
+    }
+
+    /** Saves all of it or, if it rejects, nothing. */
+    async transaction({ clear = false, delete: remove = [], set = {} }: Transaction<T>): Promise<void> {
+        await this.ready;
+
+        let entries: [keyof T, T[keyof T]][] = [],
+            heard = this.isHeard(),
+            keys = Object.keys(set) as (keyof T)[],
+            old = {} as Partial<T>;
+
+        for (let i = 0, n = keys.length; i < n; i++) {
+            entries.push([keys[i], await serialize(set[keys[i]], this.cipher) as T[keyof T]]);
+        }
+
+        if (heard) {
+            old = clear ? await this.all() : await this.only(...remove, ...keys);
+        }
+
+        if (clear) {
+            entries.push([VERSION_KEY as keyof T, this.version as T[keyof T]]);
+        }
+
+        await this.driver.transaction({ clear, remove, set: entries });
+
+        if (heard) {
+            for (let key of new Set<keyof T>([...(clear ? Object.keys(old) as (keyof T)[] : []), ...remove])) {
+                if (!Object.hasOwn(set, key)) {
+                    notify(this.globals, this.listeners, key, undefined, old[key as keyof T]);
+                }
+            }
+
+            for (let i = 0, n = keys.length; i < n; i++) {
+                notify(this.globals, this.listeners, keys[i], set[keys[i]], old[keys[i]]);
+            }
+        }
     }
 
     async clear(): Promise<void> {
@@ -308,6 +359,12 @@ class Local<T> {
         for (let i = 0, n = keys.length; i < n; i++) {
             notify(this.globals, this.listeners, keys[i], undefined, oldValues.get(keys[i]));
         }
+    }
+
+    /** Deletes the storage itself, without telling subscribers. Using it again begins an empty one. */
+    async destroy(): Promise<void> {
+        await this.ready.catch(() => {});
+        await this.driver.destroy();
     }
 
     async filter(fn: Filter<T>): Promise<T> {
@@ -527,7 +584,8 @@ class Local<T> {
             failed: string[] = [],
             fetchKeys = Object.keys(values) as (keyof T)[],
             oldValues = new Map<keyof T, T[keyof T] | undefined>(),
-            raw = await this.driver.only(fetchKeys);
+            // Only subscribers need the old values.
+            raw = this.isHeard() ? await this.driver.only(fetchKeys) : new Map<keyof T, T[keyof T]>();
 
         for (let key of fetchKeys) {
             let value = raw.get(key),
@@ -661,4 +719,5 @@ export default <T>(options: Options, secret?: string) => {
     return new Local<T>(options, secret);
 };
 export { DriverType } from './constants';
+export type { Transaction } from './types';
 export type { Local };

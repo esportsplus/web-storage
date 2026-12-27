@@ -1,5 +1,5 @@
 import { compress, decompress } from '~/lz';
-import type { Driver } from '~/types';
+import type { Driver, DriverTransaction } from '~/types';
 
 
 class WebStorageDriver<T> implements Driver<T> {
@@ -71,6 +71,52 @@ class WebStorageDriver<T> implements Driver<T> {
         return result;
     }
 
+    // Nothing else runs in between, and if the storage is full, what was changed is put back.
+    async transaction({ clear, remove, set }: DriverTransaction<T>): Promise<void> {
+        let before = new Map<string, string | null>(),
+            entries = set.map(([key, value]): [string, string] => [this.key(key), this.serialize(value)]),
+            gone = remove.map((key) => this.key(key)),
+            storage = this.storage;
+
+        if (clear) {
+            gone = gone.concat(this.getKeys().map((key) => this.prefix + key));
+        }
+
+        try {
+            for (let i = 0, n = gone.length; i < n; i++) {
+                if (!before.has(gone[i])) {
+                    before.set(gone[i], storage.getItem(gone[i]));
+                }
+
+                storage.removeItem(gone[i]);
+            }
+
+            for (let i = 0, n = entries.length; i < n; i++) {
+                let [key, value] = entries[i];
+
+                if (!before.has(key)) {
+                    before.set(key, storage.getItem(key));
+                }
+
+                storage.setItem(key, value);
+            }
+        }
+        catch (error) {
+            // First make room, or the old values may not fit.
+            for (let key of before.keys()) {
+                storage.removeItem(key);
+            }
+
+            for (let [key, value] of before) {
+                if (value !== null) {
+                    storage.setItem(key, value);
+                }
+            }
+
+            throw error;
+        }
+    }
+
     async clear(): Promise<void> {
         let keys = this.getKeys();
 
@@ -83,6 +129,10 @@ class WebStorageDriver<T> implements Driver<T> {
         for (let i = 0, n = keys.length; i < n; i++) {
             this.storage.removeItem(this.key(keys[i]));
         }
+    }
+
+    async destroy(): Promise<void> {
+        return this.clear();
     }
 
     async get(key: keyof T): Promise<T[keyof T] | undefined> {
